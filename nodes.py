@@ -8,6 +8,10 @@ import requests
 import time
 import random
 import json
+import base64
+import numpy as np
+from io import BytesIO
+from PIL import Image
 
 class EbuLMStudioLoadModel:
     ERROR_NO_MODEL_FOUND = "no model by that name found"
@@ -534,6 +538,9 @@ class EbuLMStudioMakeRequest:
                 }),
                 "utf8_safe_replace": ("BOOLEAN", {"default": False}),
             },
+            "optional": {
+                "image": ("IMAGE",),
+            },
         }
 
     RETURN_TYPES = ("STRING",)
@@ -551,7 +558,7 @@ class EbuLMStudioMakeRequest:
             print(f"Warning: UTF-8 sanitization failed: {str(e)}")
             return text.encode('ascii', 'replace').decode('ascii')
 
-    def generateText(self, preset, prompt, system_message, url, context_length, seed, max_tokens, temp, top_p, utf8_safe_replace):
+    def generateText(self, preset, prompt, system_message, url, context_length, seed, max_tokens, temp, top_p, utf8_safe_replace, image=None):
         # Use preset system prompt if not "Custom", otherwise use the provided system_message
         if preset != "Custom" and preset in self.SYSTEM_PROMPTS:
             active_system_message = self.SYSTEM_PROMPTS[preset]
@@ -560,14 +567,45 @@ class EbuLMStudioMakeRequest:
             active_system_message = system_message
             print("Using custom system message")
 
-        description = self.call_api(prompt, active_system_message, url, context_length, seed, max_tokens, temp, top_p, utf8_safe_replace)
+        description = self.call_api(prompt, active_system_message, url, context_length, seed, max_tokens, temp, top_p, utf8_safe_replace, image)
         return (description,)
 
-    def call_api(self, prompt_text, system_message, url, context_length, seed, max_tokens, temp, top_p, utf8_safe_replace):
+    def image_to_base64(self, image_tensor):
+        """Convert ComfyUI image tensor to base64 encoded PNG."""
+        # ComfyUI images are in format [B, H, W, C] with values 0-1
+        # Take first image if batch
+        img_np = image_tensor[0].cpu().numpy()
+        # Convert from 0-1 float to 0-255 uint8
+        img_np = (img_np * 255).astype(np.uint8)
+        # Convert to PIL Image
+        img_pil = Image.fromarray(img_np)
+        # Convert to base64
+        buffered = BytesIO()
+        img_pil.save(buffered, format="PNG")
+        img_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
+        return img_base64
+
+    def call_api(self, prompt_text, system_message, url, context_length, seed, max_tokens, temp, top_p, utf8_safe_replace, image=None):
+        # Build messages based on whether image is provided
+        messages = [
+            { "role": "system", "content": f"{system_message}\n" }
+        ]
+
+        if image is not None:
+            # Vision model format with image
+            print("Image provided - using vision model format")
+            base64_image = self.image_to_base64(image)
+            user_content = [
+                {"type": "text", "text": f"{prompt_text}\n"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{base64_image}"}}
+            ]
+            messages.append({"role": "user", "content": user_content})
+        else:
+            # Text-only format
+            messages.append({"role": "user", "content": f"{prompt_text}\n"})
+
         payload = {
-            "messages": [
-                { "role": "system", "content": f"{system_message}\n" },
-                { "role": "user", "content": f"{prompt_text}\n" }],
+            "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temp,
             "top_p": top_p,
